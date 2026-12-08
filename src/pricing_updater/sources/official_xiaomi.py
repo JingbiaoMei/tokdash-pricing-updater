@@ -7,17 +7,56 @@ import httpx
 
 from ._pricing_tables import html_tables, plain, price_columns, usd_price
 
-XIAOMI_PRICING_URL = "https://mimo.mi.com/static/docs/price/pay-as-you-go.md"
+XIAOMI_PRICING_URL = "https://mimo.mi.com/docs/en-US/price/pay-as-you-go.md"
+# The site's documentation index, which links every doc's Markdown by title.
+XIAOMI_DOCS_INDEX_URL = "https://mimo.mi.com/llms.txt"
 
 
 def fetch_xiaomi_official(timeout: int = 30) -> dict[str, dict]:
+    models = _fetch_and_parse(XIAOMI_PRICING_URL, timeout)
+    if models:
+        return models
+    # The docs moved once already (from /static/docs/price/, 2026-12). A moved path
+    # is not always a 404: the docs app answers unknown paths under /docs/ with its
+    # HTML shell and a 200, which parses to nothing. Either way, ask the index
+    # where the document lives now.
+    indexed = _pricing_url_from_index(timeout)
+    if not indexed or indexed == XIAOMI_PRICING_URL:
+        return {}
+    print(f"  NOTE: Xiaomi pricing moved to {indexed}; update XIAOMI_PRICING_URL")
+    return _fetch_and_parse(indexed, timeout)
+
+
+def _fetch_and_parse(url: str, timeout: int) -> dict[str, dict]:
     try:
-        response = httpx.get(XIAOMI_PRICING_URL, timeout=timeout, follow_redirects=True)
+        response = httpx.get(url, timeout=timeout, follow_redirects=True)
         response.raise_for_status()
     except httpx.HTTPError as exc:
-        print(f"  WARNING: Could not fetch Xiaomi pricing: {exc}")
+        print(f"  WARNING: Could not fetch Xiaomi pricing from {url}: {exc}")
         return {}
-    return _parse_pricing(response.text, XIAOMI_PRICING_URL)
+    return _parse_pricing(response.text, url)
+
+
+def _pricing_url_from_index(timeout: int) -> str | None:
+    try:
+        response = httpx.get(XIAOMI_DOCS_INDEX_URL, timeout=timeout, follow_redirects=True)
+        response.raise_for_status()
+    except httpx.HTTPError as exc:
+        print(f"  WARNING: Could not fetch the Xiaomi docs index: {exc}")
+        return None
+    return _find_pricing_link(response.text)
+
+
+def _find_pricing_link(index: str) -> str | None:
+    """The pay-as-you-go Markdown link in llms.txt, preferring the English doc.
+
+    The index lists it as ``- [Pay-As-You-Go API](https://mimo.mi.com/docs/en-US/price/pay-as-you-go.md)``.
+    Only an https link on a mi.com host counts: the index is fetched text, and
+    the URL it names is fetched next.
+    """
+    links = re.findall(r"\]\((https://(?:[a-z0-9-]+\.)*mi\.com/[^)\s]*/pay-as-you-go\.md)\)", index, re.I)
+    english = [link for link in links if "/en" in link.lower()]
+    return (english or links or [None])[0]
 
 
 def _parse_pricing(document: str, source_url: str = XIAOMI_PRICING_URL) -> dict[str, dict]:
