@@ -163,6 +163,80 @@ def test_fetchers_use_current_public_documents(monkeypatch, module, fixture, exp
         assert requested == [module.XIAOMI_PRICING_URL]
 
 
+def test_xiaomi_reads_the_december_2026_document():
+    # Same tables as before, with every cell wrapped in a styled <span>, and the
+    # deprecated v2.5 rows gone.
+    models = official_xiaomi._parse_pricing(_fixture("xiaomi_pricing_2026-12.md"))
+    assert set(models) == {"mimo-v2.6-pro", "mimo-v2.6-flash", "mimo-v2.6-pro-ultraspeed"}
+    assert models["mimo-v2.6-pro"] | {"source": None} == {
+        "provider": "xiaomi", "currency": "USD", "source": None,
+        "input": 0.435, "output": 0.87, "cache_read": 0.0036, "cache_write": 0,
+    }
+    assert models["mimo-v2.6-flash"]["input"] == 0.14
+    assert models["mimo-v2.6-pro-ultraspeed"]["output"] == 8.7
+
+
+_MOVED = "https://mimo.mi.com/docs/en-US/v2/price/pay-as-you-go.md"
+_INDEX = (
+    "## Pricing\n\n"
+    f"- [Pay‑As‑You‑Go API]({_MOVED.replace('/en-US/', '/zh-CN/')})\n"
+    f"- [Pay‑As‑You‑Go API]({_MOVED})\n"
+    "- [Token Plan](https://mimo.mi.com/docs/en-US/v2/price/token-plan.md)\n"
+)
+
+
+class _NotFound(_Response):
+    def raise_for_status(self):
+        raise httpx.HTTPStatusError("404", request=None, response=None)
+
+
+@pytest.mark.parametrize("stale", [
+    _NotFound("Not Found"),
+    # The docs app serves its shell, with a 200, for paths it does not know.
+    _Response("<!doctype html><html><body><div id='root'></div></body></html>"),
+])
+def test_xiaomi_finds_a_moved_document_through_the_docs_index(monkeypatch, stale):
+    requested = []
+    pages = {
+        official_xiaomi.XIAOMI_PRICING_URL: stale,
+        official_xiaomi.XIAOMI_DOCS_INDEX_URL: _Response(_INDEX),
+        _MOVED: _Response(_fixture("xiaomi_pricing_2026-12.md")),
+    }
+    def get(url, **kwargs):
+        requested.append(url)
+        return pages[url]
+    monkeypatch.setattr(official_xiaomi.httpx, "get", get)
+    models = official_xiaomi.fetch_xiaomi_official(timeout=7)
+    assert requested == [official_xiaomi.XIAOMI_PRICING_URL, official_xiaomi.XIAOMI_DOCS_INDEX_URL, _MOVED]
+    assert set(models) == {"mimo-v2.6-pro", "mimo-v2.6-flash", "mimo-v2.6-pro-ultraspeed"}
+    assert all(row["source"] == _MOVED for row in models.values())
+
+
+def test_xiaomi_does_not_refetch_the_same_document_the_index_names(monkeypatch):
+    requested = []
+    index = f"- [Pay‑As‑You‑Go API]({official_xiaomi.XIAOMI_PRICING_URL})\n"
+    def get(url, **kwargs):
+        requested.append(url)
+        return _Response(index if url == official_xiaomi.XIAOMI_DOCS_INDEX_URL else "<html></html>")
+    monkeypatch.setattr(official_xiaomi.httpx, "get", get)
+    assert official_xiaomi.fetch_xiaomi_official() == {}
+    assert requested == [official_xiaomi.XIAOMI_PRICING_URL, official_xiaomi.XIAOMI_DOCS_INDEX_URL]
+
+
+@pytest.mark.parametrize("link", [
+    "http://mimo.mi.com/docs/en-US/price/pay-as-you-go.md",
+    "https://mimo.mi.com.example.net/docs/en-US/price/pay-as-you-go.md",
+    "https://evilmi.com/docs/en-US/price/pay-as-you-go.md",
+    "https://mimo.mi.com/docs/en-US/price/token-plan.md",
+])
+def test_xiaomi_index_link_must_be_an_https_mi_com_pricing_doc(link):
+    assert official_xiaomi._find_pricing_link(f"- [Pay-As-You-Go API]({link})") is None
+
+
+def test_xiaomi_index_prefers_the_english_document():
+    assert official_xiaomi._find_pricing_link(_INDEX) == _MOVED
+
+
 def test_kimi_can_fall_back_to_rendered_html_when_markdown_is_unavailable(monkeypatch):
     html = ('<table><tr><th>Model</th><th>Unit</th><th>Input Price</th><th>Output Price</th></tr>'
             '<tr><td>kimi-k3</td><td>1M tokens</td><td>$3</td><td>$15</td></tr></table>')
